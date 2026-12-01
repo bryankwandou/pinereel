@@ -37,17 +37,20 @@ function buildUpstreamHeaders(
       const clientParam = parsed.searchParams.get('c');
       if (clientParam === 'ANDROID') {
         ua = 'com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip';
-        sendReferer = false;
       } else if (clientParam === 'IOS') {
         ua = 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
-        sendReferer = false;
       }
+      sendReferer = false;
     } else if (
       host.includes('cdninstagram.com') ||
       host.includes('fbcdn.net') ||
       host.includes('vimeocdn.com') ||
       host.includes('pipedproxy') ||
-      host.includes('eeinstagram.com')
+      host.includes('eeinstagram.com') ||
+      host.includes('uuinstagram.com') ||
+      host.includes('tiktokcdn.com') ||
+      host.includes('tiktokv.com') ||
+      host.includes('dmcdn.net')
     ) {
       sendReferer = false;
     }
@@ -328,6 +331,18 @@ export async function proxyMediaStream(
       { error: `Blocked non-media content type (${ct || 'unknown'}).` },
       { status: 415 }
     );
+  }
+
+  // If upstream resolved to an HLS playlist during a file download, stitch segments into real video bytes
+  if (asAttachmentFilename && ct && ct.toLowerCase().includes('mpegurl')) {
+    await upstream.body.cancel().catch(() => { });
+    return proxyHlsAsDownloadableVideo(currentUrl, asAttachmentFilename, sourcePageUrl);
+  }
+
+  // If upstream returned an HLS playlist by Content-Type (even without .m3u8 in URL), stitch segments for download
+  if (asAttachmentFilename && ct && ct.toLowerCase().includes('mpegurl')) {
+    await upstream.body.cancel().catch(() => { });
+    return proxyHlsAsDownloadableVideo(currentUrl, asAttachmentFilename, sourcePageUrl);
   }
 
   const outHeaders = new Headers();

@@ -568,21 +568,211 @@ async function resolveArchiveOrg(url: string, safety: SafetyReport): Promise<Res
   };
 }
 
+interface CliptoMediaItem {
+  url?: string;
+  quality?: string;
+  qualityLabel?: string;
+  label?: string;
+  extension?: string;
+  ext?: string;
+  type?: string;
+  is_audio?: boolean;
+  audioAvailable?: boolean;
+  width?: number | null;
+  height?: number | null;
+  resolution?: string | null;
+  contentLength?: string | number | null;
+  data_size?: number | null;
+  mimeType?: string;
+  itag?: number;
+}
+
+interface CliptoResult {
+  title: string | null;
+  author: string | null;
+  thumbnailUrl: string | null;
+  durationSeconds: number | null;
+  variants: MediaStreamVariant[];
+}
+
+function parseCliptoHeight(m: CliptoMediaItem): number | null {
+  if (typeof m.height === 'number' && Number.isFinite(m.height) && m.height > 0) {
+    return m.height;
+  }
+  const qStr = `${m.qualityLabel || ''} ${m.quality || ''} ${m.label || ''}`;
+  const pMatch = qStr.match(/(\d{3,4})p/i);
+  if (pMatch) return Number(pMatch[1]);
+  if (m.resolution) {
+    const dims = m.resolution.match(/(\d{3,4})x(\d{3,4})/i);
+    if (dims) return Math.min(Number(dims[1]), Number(dims[2]));
+  }
+  if (/\bhd\b/i.test(qStr)) return 720;
+  if (/\bsd\b/i.test(qStr)) return 480;
+  return null;
+}
+
+async function fetchCliptoMedias(
+  targetUrl: string,
+  fallbackTitle: string,
+  idPrefix: string,
+  timeoutMs = 7500
+): Promise<CliptoResult | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch('https://www.clipto.com/api/youtube', {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://www.clipto.com',
+        Referer: 'https://www.clipto.com/media-downloader/youtube-downloader',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      body: JSON.stringify({ url: targetUrl }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      title?: string;
+      author?: string;
+      thumbnail?: string;
+      duration?: number | string;
+      medias?: CliptoMediaItem[];
+    } | null;
+
+    if (!data?.success || !Array.isArray(data.medias) || data.medias.length === 0) {
+      return null;
+    }
+
+    const cleanTitle =
+      typeof data.title === 'string' && data.title.trim()
+        ? data.title.trim().split('\n')[0].slice(0, 120)
+        : fallbackTitle;
+    const cleanAuthor =
+      typeof data.author === 'string' && data.author.trim() ? data.author.trim() : null;
+    const cleanThumb =
+      typeof data.thumbnail === 'string' && /^https?:\/\//i.test(data.thumbnail)
+        ? data.thumbnail
+        : null;
+    const parsedDuration =
+      typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration > 0
+        ? Math.round(data.duration)
+        : typeof data.duration === 'string' && /^\d+$/.test(data.duration)
+          ? Number(data.duration)
+          : null;
+
+    const candidates = data.medias
+      .filter((m) => {
+        if (!m.url || !/^https?:\/\//i.test(m.url)) return false;
+        const rawExt = (m.extension || m.ext || '').toLowerCase();
+        if (m.type === 'audio' || rawExt === 'm4a' || rawExt === 'mp3' || rawExt === 'opus') {
+          return false;
+        }
+        return true;
+      })
+      .map((m) => {
+        const rawExt = (m.extension || m.ext || '').toLowerCase();
+        const isHls =
+          rawExt === 'm3u8' ||
+          /\.m3u8(\?|#|$)/i.test(m.url!) ||
+          Boolean(m.mimeType?.toLowerCase().includes('mpegurl'));
+        const ext = isHls ? 'm3u8' : rawExt === 'webm' ? 'webm' : 'mp4';
+        const hasAudio = m.is_audio !== false && m.audioAvailable !== false;
+        const height = parseCliptoHeight(m);
+        const rawSize = m.contentLength ?? m.data_size ?? null;
+        const sizeNum = rawSize !== null ? Number(rawSize) : NaN;
+        const filesizeBytes = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : null;
+        const tier =
+          !isHls && ext === 'mp4' && hasAudio
+            ? 0
+            : !isHls && hasAudio
+              ? 1
+              : isHls && hasAudio
+                ? 2
+                : !isHls && ext === 'mp4'
+                  ? 3
+                  : 4;
+        return { m, ext, isHls, hasAudio, height, filesizeBytes, tier };
+      })
+      .sort((a, b) => {
+        if (a.tier !== b.tier) return a.tier - b.tier;
+        return (b.height ?? 0) - (a.height ?? 0);
+      });
+
+    const variants: MediaStreamVariant[] = [];
+    const seenUrls = new Set<string>();
+    let videoOnlyCount = 0;
+
+    for (const c of candidates) {
+      if (variants.length >= 4) break;
+      if (!c.hasAudio && videoOnlyCount >= 1) continue;
+      if (seenUrls.has(c.m.url!)) continue;
+      seenUrls.add(c.m.url!);
+
+      const okStream = await verifyDirectStreamCandidate(c.m.url!, undefined, 0);
+      if (!okStream) continue;
+
+      if (!c.hasAudio) videoOnlyCount++;
+      const resLabel = c.height ? `${c.height}p` : c.m.quality || (c.isHls ? 'Adaptive' : 'HD');
+      const suffix = c.isHls
+        ? 'HLS'
+        : c.hasAudio
+          ? `${c.ext.toUpperCase()} (Audio+Video)`
+          : `${c.ext.toUpperCase()} (Video Only)`;
+      variants.push({
+        id: `${idPrefix}-clipto-${variants.length}`,
+        label: `${resLabel} ${suffix}`.trim(),
+        ext: c.ext,
+        url: c.m.url!,
+        proxyUrl: buildProxyUrl(c.m.url!, targetUrl),
+        downloadUrl: buildDownloadUrl(c.m.url!, cleanTitle, c.isHls ? 'mp4' : c.ext, targetUrl),
+        qualityHeight: c.height,
+        hasAudio: c.hasAudio,
+        hasVideo: true,
+        filesizeBytes: c.filesizeBytes,
+        mimeType: c.isHls ? 'application/vnd.apple.mpegurl' : `video/${c.ext}`,
+        isHls: c.isHls,
+      });
+    }
+
+    if (variants.length === 0) return null;
+    return {
+      title: cleanTitle,
+      author: cleanAuthor,
+      thumbnailUrl: cleanThumb,
+      durationSeconds: parsedDuration,
+      variants,
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function resolveYouTubeCloud(url: string, safety: SafetyReport): Promise<ResolvedMedia | null> {
   const videoId = extractYouTubeId(url);
   if (!videoId) return null;
 
-  const [oembed, watchHtml] = await Promise.all([
+  const canonicalYtUrl = `https://www.youtube.com/watch?v=${videoId}`;
+
+  const [oembed, watchHtml, cliptoResult] = await Promise.all([
     fetchJsonWithTimeout<{ title?: string; author_name?: string; thumbnail_url?: string }>(
-      `https://www.youtube.com/oembed?url=${encodeURIComponent(`https://www.youtube.com/watch?v=${videoId}`)}&format=json`
+      `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalYtUrl)}&format=json`
     ),
-    fetchTextBounded(`https://www.youtube.com/watch?v=${videoId}`),
+    fetchTextBounded(canonicalYtUrl),
+    fetchCliptoMedias(canonicalYtUrl, `YouTube Video (${videoId})`, 'yt'),
   ]);
 
-  let title = oembed?.title || `YouTube Video (${videoId})`;
-  let author = oembed?.author_name || 'YouTube Creator';
-  const thumbnailUrl = oembed?.thumbnail_url || `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
-  let durationSeconds: number | null = null;
+  let title = oembed?.title || cliptoResult?.title || `YouTube Video (${videoId})`;
+  let author = oembed?.author_name || cliptoResult?.author || 'YouTube Creator';
+  const thumbnailUrl =
+    oembed?.thumbnail_url ||
+    cliptoResult?.thumbnailUrl ||
+    `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
+  let durationSeconds: number | null = cliptoResult?.durationSeconds ?? null;
   let isFamilySafe: boolean | undefined;
   let description: string | undefined;
   let keywords: string[] | undefined;
@@ -663,8 +853,18 @@ async function resolveYouTubeCloud(url: string, safety: SafetyReport): Promise<R
           }
         }
       } catch {
-        // Continue to InnerTube & Piped cloud extractors
+        // Continue to cloud extractors
       }
+    }
+  }
+
+  // Merge datacenter-verified Clipto MP4 streams (muxed Audio+Video MP4 first)
+  if (variants.length === 0 && cliptoResult?.variants.length) {
+    for (const v of cliptoResult.variants) {
+      variants.push({
+        ...v,
+        downloadUrl: buildDownloadUrl(v.url, title, v.isHls ? 'mp4' : v.ext, url),
+      });
     }
   }
 
@@ -1072,6 +1272,12 @@ async function resolveTikTokCloud(url: string, safety: SafetyReport): Promise<Re
   }
 
   const ttId = tikwm?.data?.id || extractTikTokId(url);
+  if (variants.length === 0) {
+    const cliptoTt = await fetchCliptoMedias(url, title, 'tt');
+    if (cliptoTt?.variants.length) {
+      variants.push(...cliptoTt.variants);
+    }
+  }
   if (variants.length === 0 && !ttId && !oembed) return null;
 
   const updatedSafety = classifyMetadataSafety(safety, { title });
@@ -1101,50 +1307,71 @@ async function resolveInstagramCloud(url: string, safety: SafetyReport): Promise
   const ig = extractInstagramShortcode(url);
   if (!ig) return null;
 
-  const embedPath = `https://www.instagram.com/${ig.kind}/${ig.code}/embed/`;
+  const canonicalIgUrl = `https://www.instagram.com/${ig.kind}/${ig.code}/`;
+  const embedPath = `${canonicalIgUrl}embed/`;
+  const uuUrl = `https://www.uuinstagram.com/${ig.kind}/${ig.code}/`;
   const eeUrl = `https://www.eeinstagram.com/${ig.kind}/${ig.code}/`;
 
-  const [embedHtml, eeHtml] = await Promise.all([
+  const fetchBotOgHtml = async (target: string): Promise<string | null> => {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5500);
+      const r = await fetch(target, {
+        signal: ctrl.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)',
+          Accept: 'text/html',
+        },
+      }).finally(() => clearTimeout(timer));
+      return r.ok ? await r.text() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const [cliptoIg, uuHtml, eeHtml, embedHtml] = await Promise.all([
+    fetchCliptoMedias(canonicalIgUrl, `Instagram ${ig.kind === 'reel' ? 'Reel' : 'Video'} (${ig.code})`, 'ig'),
+    fetchBotOgHtml(uuUrl),
+    fetchBotOgHtml(eeUrl),
     fetchTextBounded(`${embedPath}captioned/`),
-    (async () => {
-      try {
-        const ctrl = new AbortController();
-        const timer = setTimeout(() => ctrl.abort(), 5500);
-        const r = await fetch(eeUrl, {
-          signal: ctrl.signal,
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)',
-            Accept: 'text/html',
-          },
-        }).finally(() => clearTimeout(timer));
-        return r.ok ? await r.text() : null;
-      } catch {
-        return null;
-      }
-    })(),
   ]);
 
   const variants: MediaStreamVariant[] = [];
-  let title = `Instagram ${ig.kind === 'reel' ? 'Reel' : 'Video'} (${ig.code})`;
-  let author = 'Instagram';
-  let thumb: string | null = null;
+  let title = cliptoIg?.title || `Instagram ${ig.kind === 'reel' ? 'Reel' : 'Video'} (${ig.code})`;
+  let author = cliptoIg?.author || 'Instagram';
+  let thumb: string | null = cliptoIg?.thumbnailUrl || null;
 
-  // 1. Primary Instagram MP4 extractor via og:video + 302 CDN resolution (yields direct scontent.cdninstagram.com MP4 with audio!)
-  if (eeHtml) {
-    const eeAuthor = extractMetaTag(eeHtml, 'twitter:title');
-    if (eeAuthor) author = eeAuthor;
-    const eeDesc = extractMetaTag(eeHtml, 'og:description');
-    if (eeDesc?.trim()) title = eeDesc.trim().split('\n')[0].slice(0, 96);
-    const eeImg = extractMetaTag(eeHtml, 'og:image');
-    if (eeImg && /^https?:/i.test(eeImg)) thumb = eeImg;
+  // 1. Primary cloud extractor (Clipto verified direct fbcdn/cdninstagram MP4 with audio)
+  if (cliptoIg?.variants.length) {
+    for (const v of cliptoIg.variants) {
+      variants.push(v);
+    }
+  }
 
-    const rawEeVid =
-      extractMetaTag(eeHtml, 'og:video:secure_url') ||
-      extractMetaTag(eeHtml, 'og:video') ||
-      extractMetaTag(eeHtml, 'twitter:player:stream');
-    if (rawEeVid) {
+  // 2. Redundant og:video + 302 CDN resolution via uuinstagram.com & eeinstagram.com
+  if (variants.length === 0) {
+    for (const [mirrorBase, mirrorHtml] of [
+      [uuUrl, uuHtml],
+      [eeUrl, eeHtml],
+    ] as const) {
+      if (!mirrorHtml) continue;
+      const mAuthor = extractMetaTag(mirrorHtml, 'twitter:title');
+      if (mAuthor && author === 'Instagram') author = mAuthor;
+      const mDesc = extractMetaTag(mirrorHtml, 'og:description');
+      if (mDesc?.trim() && title.startsWith('Instagram ')) {
+        title = mDesc.trim().split('\n')[0].slice(0, 96);
+      }
+      const mImg = extractMetaTag(mirrorHtml, 'og:image');
+      if (mImg && /^https?:/i.test(mImg) && !thumb) thumb = mImg;
+
+      const rawVid =
+        extractMetaTag(mirrorHtml, 'og:video:secure_url') ||
+        extractMetaTag(mirrorHtml, 'og:video') ||
+        extractMetaTag(mirrorHtml, 'twitter:player:stream');
+      if (!rawVid) continue;
+
       try {
-        let resolvedVid = new URL(rawEeVid, eeUrl).toString();
+        let resolvedVid = new URL(rawVid, mirrorBase).toString();
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 4500);
         const redir = await fetch(resolvedVid, {
@@ -1175,9 +1402,10 @@ async function resolveInstagramCloud(url: string, safety: SafetyReport): Promise
             mimeType: 'video/mp4',
             isHls: false,
           });
+          break;
         }
       } catch {
-        // Fall through to embed/captioned check
+        // Try next mirror
       }
     }
   }
@@ -1282,6 +1510,13 @@ async function resolveDailymotionCloud(url: string, safety: SafetyReport): Promi
     }
   }
 
+  if (variants.length === 0) {
+    const cliptoDm = await fetchCliptoMedias(url, title, 'dm');
+    if (cliptoDm?.variants.length) {
+      variants.push(...cliptoDm.variants);
+    }
+  }
+  variants.sort((a, b) => Number(a.isHls) - Number(b.isHls));
   const updatedSafety = classifyMetadataSafety(safety, { title });
   const preferred = variants.find((v) => !v.isHls) ?? variants[0] ?? null;
 
@@ -1451,6 +1686,13 @@ async function resolveVimeoCloud(url: string, safety: SafetyReport): Promise<Res
     }
   }
 
+  if (variants.length === 0) {
+    const cliptoVm = await fetchCliptoMedias(url, title, 'vm');
+    if (cliptoVm?.variants.length) {
+      variants.push(...cliptoVm.variants);
+    }
+  }
+  variants.sort((a, b) => Number(a.isHls) - Number(b.isHls));
   const updatedSafety = classifyMetadataSafety(safety, { title });
   const preferred = variants.find((v) => !v.isHls) ?? variants[0] ?? null;
 
@@ -1616,7 +1858,7 @@ async function verifyDirectStreamCandidate(
       headers,
     });
 
-    if (res.status === 405 || res.status === 403 || res.status === 501) {
+    if (res.status === 400 || res.status === 405 || res.status === 403 || res.status === 501) {
       res = await fetch(candidateUrl, {
         method: 'GET',
         signal: controller.signal,
@@ -1999,12 +2241,16 @@ async function resolveSearchOrPortalVideoCloud(
       let thumb: string | null = null;
 
       if (embedHtml) {
+        const metaThreadVid =
+          extractMetaTag(embedHtml, 'og:video:secure_url') ||
+          extractMetaTag(embedHtml, 'og:video');
         const vidMatch =
           embedHtml.match(/<video[^>]+src=["']([^"']+)["']/i) ||
           embedHtml.match(/"video_versions"\s*:\s*\[\s*\{\s*[^}]*"url"\s*:\s*"([^"]+)"/i);
-        if (vidMatch?.[1]) {
+        const rawThreadVid = vidMatch?.[1] || metaThreadVid;
+        if (rawThreadVid) {
           const cleanVid = decodeHtmlEntities(
-            vidMatch[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/')
+            rawThreadVid.replace(/\\u0026/g, '&').replace(/\\\//g, '/')
           );
           if (/^https?:\/\//i.test(cleanVid)) {
             variants.push({
@@ -2108,6 +2354,13 @@ async function resolveSearchOrPortalVideoCloud(
               });
             }
           }
+        }
+      }
+
+      if (variants.length === 0 && !isPostOnly) {
+        const cliptoFb = await fetchCliptoMedias(url, title, 'fb');
+        if (cliptoFb?.variants.length) {
+          variants.push(...cliptoFb.variants);
         }
       }
 
@@ -2248,19 +2501,34 @@ async function resolveAnyWebVideoPage(
   }
 
   // Structured player config extraction for external media sites (TED, W3Schools, JWPlayer, Video.js, Plyr, etc.)
-  const structuredPlayerUrls = new Set<string>();
-  for (const cfgMatch of html.matchAll(
+  const normalizedHtml = html.replace(/\\\//g, '/').replace(/\\u0026/gi, '&');
+  const structuredMp4Urls = new Set<string>();
+  const structuredHlsUrls = new Set<string>();
+  for (const cfgMatch of normalizedHtml.matchAll(
     /(?:file|src|mp4|mp4Url|videoUrl|video_url|streamUrl|mediaUrl|playbackUrl|hd_url|sd_url|fallback|downloadUrl|contentUrl)["']?\s*[:=]\s*["']((?:https?:\/\/|\/)[^"'\s<>\\]+\.(?:mp4|webm|m4v|mov|m3u8)(?:\?[^"'\s<>\\]*)?)["']/gi
   )) {
-    const raw = decodeHtmlEntities(cfgMatch[1].replace(/\\u0026/g, '&').replace(/\\\//g, '/'));
-    if (!PREVIEW_OR_DECO_MEDIA_RE.test(raw)) {
-      structuredPlayerUrls.add(raw);
+    const raw = decodeHtmlEntities(cfgMatch[1]);
+    if (PREVIEW_OR_DECO_MEDIA_RE.test(raw)) continue;
+    if (/\.m3u8(\?|#|$)/i.test(raw)) {
+      if (structuredHlsUrls.size < 3) structuredHlsUrls.add(raw);
+    } else if (structuredMp4Urls.size < 6) {
+      structuredMp4Urls.add(raw);
     }
-    if (structuredPlayerUrls.size >= 4) break;
+    if (structuredMp4Urls.size >= 6 && structuredHlsUrls.size >= 3) break;
   }
-  for (const su of structuredPlayerUrls) {
+  for (const su of structuredMp4Urls) {
     candidateUrls.push({ url: su, authoritative: false });
   }
+  for (const su of structuredHlsUrls) {
+    candidateUrls.push({ url: su, authoritative: false });
+  }
+
+  // Prioritize progressive MP4/WebM candidates ahead of HLS .m3u8 so Direct MP4 is always streams[0]
+  candidateUrls.sort((a, b) => {
+    const aHls = /\.m3u8(\?|#|$)/i.test(a.url) ? 1 : 0;
+    const bHls = /\.m3u8(\?|#|$)/i.test(b.url) ? 1 : 0;
+    return aHls - bHls;
+  });
 
   const rawTitleTag = html.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1]?.trim();
   const title =
@@ -2319,7 +2587,7 @@ async function resolveAnyWebVideoPage(
       ext,
       url: resolved,
       proxyUrl: buildProxyUrl(resolved, url),
-      downloadUrl: buildDownloadUrl(resolved, title, ext, url),
+      downloadUrl: buildDownloadUrl(resolved, title, isHls ? 'mp4' : ext, url),
       qualityHeight: null,
       hasAudio: true,
       hasVideo: true,
@@ -2327,7 +2595,10 @@ async function resolveAnyWebVideoPage(
       mimeType: isHls ? 'application/vnd.apple.mpegurl' : `video/${ext}`,
       isHls,
     });
+    if (variants.filter((v) => !v.isHls).length >= 2 || variants.length >= 4) break;
   }
+
+  variants.sort((a, b) => Number(a.isHls) - Number(b.isHls));
 
   // Always compute clean embedded player or ad-shielded page fallback so the user can always view the exact original video/page
   let embedFallback: string | null = null;

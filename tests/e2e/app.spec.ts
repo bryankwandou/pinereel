@@ -181,7 +181,7 @@ test.describe('PineReel Core E2E', () => {
     await page.getByRole('radio', { name: /English/ }).click();
     await expect(page.locator('html')).toHaveAttribute('lang', 'en');
 
-    await page.getByRole('button', { name: /Nature Short \(Direct MP4\)/i }).click();
+    await page.getByRole('button', { name: /Direct MP4 \(Offline Vault\)/i }).click();
     await expect(page.getByText(/Verified Safe/i)).toBeVisible({ timeout: 20_000 });
     await page.getByRole('button', { name: /Save to Offline Vault/i }).click();
     await expect(page.getByRole('button', { name: /Saved in Offline Vault/i })).toBeVisible({
