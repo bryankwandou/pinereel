@@ -1568,48 +1568,55 @@ async function resolveDailymotionCloud(url: string, safety: SafetyReport): Promi
   const id = extractDailymotionId(url);
   if (!id) return null;
 
-  const meta = await fetchJsonWithTimeout<{
-    title?: string;
-    duration?: number;
-    owner?: { screenname?: string };
-    posters?: Record<string, string>;
-    qualities?: Record<string, { type?: string; url?: string }[]>;
-  }>(`https://www.dailymotion.com/player/metadata/video/${encodeURIComponent(id)}`);
+  const [meta, cliptoDm] = await Promise.all([
+    fetchJsonWithTimeout<{
+      title?: string;
+      duration?: number;
+      owner?: { screenname?: string };
+      posters?: Record<string, string>;
+      qualities?: Record<string, { type?: string; url?: string }[]>;
+    }>(`https://www.dailymotion.com/player/metadata/video/${encodeURIComponent(id)}`),
+    fetchCliptoMedias(url, `Dailymotion Video (${id})`, 'dm'),
+  ]);
 
-  const title = meta?.title || `Dailymotion Video (${id})`;
-  const author = meta?.owner?.screenname || 'Dailymotion';
-  const thumb = meta?.posters?.['720'] || meta?.posters?.['480'] || null;
+  const title = meta?.title || cliptoDm?.title || `Dailymotion Video (${id})`;
+  const author = meta?.owner?.screenname || cliptoDm?.author || 'Dailymotion';
+  const thumb = meta?.posters?.['720'] || meta?.posters?.['480'] || cliptoDm?.thumbnailUrl || null;
   const variants: MediaStreamVariant[] = [];
 
-  for (const [qKey, entries] of Object.entries(meta?.qualities ?? {})) {
-    for (const entry of entries ?? []) {
-      if (entry.url && /^https?:/i.test(entry.url)) {
-        const playable = await verifyDirectStreamCandidate(entry.url, url);
-        if (!playable) continue;
-        const isHls = entry.type?.includes('mpegURL') || /\.m3u8/i.test(entry.url);
-        const ext = isHls ? 'm3u8' : 'mp4';
-        variants.push({
-          id: `dm-${qKey}`,
-          label: `${qKey.toUpperCase()} ${ext.toUpperCase()}`,
-          ext,
-          url: entry.url,
-          proxyUrl: buildProxyUrl(entry.url),
-          downloadUrl: buildDownloadUrl(entry.url, title, isHls ? 'mp4' : ext, url),
-          qualityHeight: /^\d+$/.test(qKey) ? Number(qKey) : null,
-          hasAudio: true,
-          hasVideo: true,
-          filesizeBytes: null,
-          mimeType: isHls ? 'application/vnd.apple.mpegurl' : 'video/mp4',
-          isHls,
-        });
-      }
+  if (cliptoDm?.variants.length) {
+    for (const v of cliptoDm.variants) {
+      variants.push({
+        ...v,
+        downloadUrl: buildDownloadUrl(v.url, title, v.isHls ? 'mp4' : v.ext, url),
+      });
     }
   }
 
   if (variants.length === 0) {
-    const cliptoDm = await fetchCliptoMedias(url, title, 'dm');
-    if (cliptoDm?.variants.length) {
-      variants.push(...cliptoDm.variants);
+    for (const [qKey, entries] of Object.entries(meta?.qualities ?? {})) {
+      for (const entry of entries ?? []) {
+        if (entry.url && /^https?:/i.test(entry.url)) {
+          const playable = await verifyDirectStreamCandidate(entry.url, url);
+          if (!playable) continue;
+          const isHls = entry.type?.includes('mpegURL') || /\.m3u8/i.test(entry.url);
+          const ext = isHls ? 'm3u8' : 'mp4';
+          variants.push({
+            id: `dm-${qKey}`,
+            label: `${qKey.toUpperCase()} ${ext.toUpperCase()}`,
+            ext,
+            url: entry.url,
+            proxyUrl: buildProxyUrl(entry.url),
+            downloadUrl: buildDownloadUrl(entry.url, title, isHls ? 'mp4' : ext, url),
+            qualityHeight: /^\d+$/.test(qKey) ? Number(qKey) : null,
+            hasAudio: true,
+            hasVideo: true,
+            filesizeBytes: null,
+            mimeType: isHls ? 'application/vnd.apple.mpegurl' : 'video/mp4',
+            isHls,
+          });
+        }
+      }
     }
   }
   variants.sort((a, b) => Number(a.isHls) - Number(b.isHls));
