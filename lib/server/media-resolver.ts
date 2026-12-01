@@ -704,14 +704,26 @@ async function fetchCliptoMedias(
     const variants: MediaStreamVariant[] = [];
     const seenUrls = new Set<string>();
     let videoOnlyCount = 0;
+    let checkedCount = 0;
 
     for (const c of candidates) {
-      if (variants.length >= 4) break;
+      if (variants.length >= 3 || checkedCount >= 5) break;
       if (!c.hasAudio && videoOnlyCount >= 1) continue;
       if (seenUrls.has(c.m.url!)) continue;
       seenUrls.add(c.m.url!);
+      checkedCount++;
 
-      const okStream = await verifyDirectStreamCandidate(c.m.url!, undefined, 0);
+      let okStream = false;
+      if (isSignedGoogleVideoUrl(c.m.url!)) {
+        try {
+          await assertSafeRemoteUrl(c.m.url!);
+          okStream = true;
+        } catch {
+          okStream = false;
+        }
+      } else {
+        okStream = await verifyDirectStreamCandidate(c.m.url!, undefined, 0);
+      }
       if (!okStream) continue;
 
       if (!c.hasAudio) videoOnlyCount++;
@@ -752,25 +764,104 @@ async function fetchCliptoMedias(
   }
 }
 
+function isSignedGoogleVideoUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    if (!u.hostname.toLowerCase().endsWith('.googlevideo.com')) return false;
+    if (u.pathname !== '/videoplayback') return false;
+    return Boolean(
+      u.searchParams.get('expire') &&
+      (u.searchParams.get('itag') || u.searchParams.get('ei') || u.searchParams.get('id'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function fetchDavidCyrilYtMp4(
+  canonicalYtUrl: string,
+  fallbackTitle: string,
+  timeoutMs = 7500
+): Promise<CliptoResult | null> {
+  const data = await fetchJsonWithTimeout<{
+    success?: boolean;
+    result?: {
+      title?: string;
+      thumbnail?: string;
+      quality?: string;
+      download_url?: string;
+    };
+  }>(`https://apis.davidcyriltech.my.id/download/ytmp4?url=${encodeURIComponent(canonicalYtUrl)}`, timeoutMs);
+
+  const dlUrl = data?.result?.download_url;
+  if (!data?.success || !dlUrl || !/^https?:\/\//i.test(dlUrl)) return null;
+
+  let okStream = false;
+  if (isSignedGoogleVideoUrl(dlUrl)) {
+    try {
+      await assertSafeRemoteUrl(dlUrl);
+      okStream = true;
+    } catch {
+      okStream = false;
+    }
+  } else {
+    okStream = await verifyDirectStreamCandidate(dlUrl, undefined, 0);
+  }
+  if (!okStream) return null;
+
+  const cleanTitle = data.result?.title?.trim() || fallbackTitle;
+  const qStr = data.result?.quality || '360p';
+  const height = parseInt(qStr, 10) || 360;
+
+  return {
+    title: cleanTitle,
+    author: null,
+    thumbnailUrl:
+      data.result?.thumbnail && /^https?:\/\//i.test(data.result.thumbnail)
+        ? data.result.thumbnail
+        : null,
+    durationSeconds: null,
+    variants: [
+      {
+        id: 'yt-dc-mp4',
+        label: `${qStr} MP4 (Audio+Video)`,
+        ext: 'mp4',
+        url: dlUrl,
+        proxyUrl: buildProxyUrl(dlUrl, canonicalYtUrl),
+        downloadUrl: buildDownloadUrl(dlUrl, cleanTitle, 'mp4', canonicalYtUrl),
+        qualityHeight: height,
+        hasAudio: true,
+        hasVideo: true,
+        filesizeBytes: null,
+        mimeType: 'video/mp4',
+        isHls: false,
+      },
+    ],
+  };
+}
+
 async function resolveYouTubeCloud(url: string, safety: SafetyReport): Promise<ResolvedMedia | null> {
   const videoId = extractYouTubeId(url);
   if (!videoId) return null;
 
   const canonicalYtUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
-  const [oembed, watchHtml, cliptoResult] = await Promise.all([
+  const [oembed, watchHtml, cliptoResult, dcResult] = await Promise.all([
     fetchJsonWithTimeout<{ title?: string; author_name?: string; thumbnail_url?: string }>(
       `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalYtUrl)}&format=json`
     ),
     fetchTextBounded(canonicalYtUrl),
     fetchCliptoMedias(canonicalYtUrl, `YouTube Video (${videoId})`, 'yt'),
+    fetchDavidCyrilYtMp4(canonicalYtUrl, `YouTube Video (${videoId})`),
   ]);
 
-  let title = oembed?.title || cliptoResult?.title || `YouTube Video (${videoId})`;
+  let title = oembed?.title || cliptoResult?.title || dcResult?.title || `YouTube Video (${videoId})`;
   let author = oembed?.author_name || cliptoResult?.author || 'YouTube Creator';
   const thumbnailUrl =
     oembed?.thumbnail_url ||
     cliptoResult?.thumbnailUrl ||
+    dcResult?.thumbnailUrl ||
     `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`;
   let durationSeconds: number | null = cliptoResult?.durationSeconds ?? null;
   let isFamilySafe: boolean | undefined;
@@ -858,9 +949,12 @@ async function resolveYouTubeCloud(url: string, safety: SafetyReport): Promise<R
     }
   }
 
-  // Merge datacenter-verified Clipto MP4 streams (muxed Audio+Video MP4 first)
-  if (variants.length === 0 && cliptoResult?.variants.length) {
-    for (const v of cliptoResult.variants) {
+  // Merge verified Clipto / backup cloud YouTube MP4 streams (muxed Audio+Video MP4 first)
+  if (variants.length === 0) {
+    const cloudYtVariants = cliptoResult?.variants.length
+      ? cliptoResult.variants
+      : dcResult?.variants ?? [];
+    for (const v of cloudYtVariants) {
       variants.push({
         ...v,
         downloadUrl: buildDownloadUrl(v.url, title, v.isHls ? 'mp4' : v.ext, url),
@@ -1490,6 +1584,8 @@ async function resolveDailymotionCloud(url: string, safety: SafetyReport): Promi
   for (const [qKey, entries] of Object.entries(meta?.qualities ?? {})) {
     for (const entry of entries ?? []) {
       if (entry.url && /^https?:/i.test(entry.url)) {
+        const playable = await verifyDirectStreamCandidate(entry.url, url);
+        if (!playable) continue;
         const isHls = entry.type?.includes('mpegURL') || /\.m3u8/i.test(entry.url);
         const ext = isHls ? 'm3u8' : 'mp4';
         variants.push({
@@ -1498,7 +1594,7 @@ async function resolveDailymotionCloud(url: string, safety: SafetyReport): Promi
           ext,
           url: entry.url,
           proxyUrl: buildProxyUrl(entry.url),
-          downloadUrl: buildDownloadUrl(entry.url, title, ext, url),
+          downloadUrl: buildDownloadUrl(entry.url, title, isHls ? 'mp4' : ext, url),
           qualityHeight: /^\d+$/.test(qKey) ? Number(qKey) : null,
           hasAudio: true,
           hasVideo: true,

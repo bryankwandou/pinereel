@@ -3,6 +3,44 @@ import { sanitizeAndInspectUrl } from '@/lib/shared/safety';
 import { assertSafeRemoteUrl } from './redirect-inspector';
 import { isYtdlpAvailable } from './media-resolver';
 
+function isSignedGoogleVideoUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    if (!host.endsWith('.googlevideo.com')) return false;
+    if (u.pathname !== '/videoplayback') return false;
+    return Boolean(
+      u.searchParams.get('expire') &&
+      (u.searchParams.get('itag') || u.searchParams.get('ei') || u.searchParams.get('id'))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function buildGoogleVideoRedirect(currentUrl: string, asAttachmentFilename?: string | null): Response {
+  const target = new URL(currentUrl);
+  if (asAttachmentFilename) {
+    const safeBase =
+      asAttachmentFilename
+        .replace(/\.[a-z0-9]{1,5}$/i, '')
+        .replace(/[^a-zA-Z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64) || 'pinereel-video';
+    target.searchParams.set('title', safeBase);
+  }
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: target.toString(),
+      'Cache-Control': 'no-store',
+      'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
 const ALLOWED_MEDIA_CT = [
   'video/',
   'audio/',
@@ -319,6 +357,11 @@ export async function proxyMediaStream(
   }
 
   if (!upstream.ok || !upstream.body) {
+    // Datacenter IPs (e.g. cloud serverless regions) can receive 403 from signed googlevideo.com URLs
+    // that succeed directly from the viewer's own browser with Content-Disposition attachment via &title=.
+    if (upstream.status === 403 && isSignedGoogleVideoUrl(currentUrl)) {
+      return buildGoogleVideoRedirect(currentUrl, asAttachmentFilename);
+    }
     return Response.json(
       { error: `Upstream responded with status ${upstream.status}` },
       { status: upstream.status >= 400 ? upstream.status : 502 }
