@@ -4,6 +4,7 @@ import {
   classifyMetadataSafety,
   detectSourcePlatform,
   isAdNetworkHost,
+  sanitizeAndInspectUrl,
   type SafetyReport,
   type SourcePlatform,
 } from '@/lib/shared/safety';
@@ -279,6 +280,132 @@ async function fetchTextBounded(url: string, maxBytes = 650_000, timeoutMs = 700
   } finally {
     clearTimeout(timer);
   }
+}
+
+interface FetchedWebPage {
+  ok: boolean;
+  status: number;
+  finalUrl: string;
+  contentType: string;
+  xFrameOptions: string;
+  csp: string;
+  html: string;
+}
+
+async function fetchWebPageWithHeaders(
+  url: string,
+  maxBytes = 750_000,
+  timeoutMs = 5500
+): Promise<FetchedWebPage | null> {
+  const desktopHeaders: Record<string, string> = {
+    'User-Agent':
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'en-US,en;q=0.9,id;q=0.8',
+    'Upgrade-Insecure-Requests': '1',
+    'Sec-Fetch-Dest': 'document',
+    'Sec-Fetch-Mode': 'navigate',
+    'Sec-Fetch-Site': 'none',
+    Cookie: 'CONSENT=YES+cb.20210328-17-p0.en+FX+999',
+  };
+  const crawlerHeaders: Record<string, string> = {
+    'User-Agent': 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)',
+    Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+  };
+
+  const tryFetch = async (headers: Record<string, string>, ms: number): Promise<Response | null> => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms);
+    try {
+      return await fetch(url, { signal: controller.signal, redirect: 'follow', headers });
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  let res = await tryFetch(desktopHeaders, timeoutMs);
+  if (!res || !res.ok || res.status === 999 || /\/(login|authwall|checkpoint)(\/|$)/i.test(res.url || '')) {
+    await res?.body?.cancel().catch(() => { });
+    const alt = await tryFetch(crawlerHeaders, 4000);
+    if (alt && (alt.ok || !res)) {
+      res = alt;
+    } else if (alt) {
+      await alt.body?.cancel().catch(() => { });
+    }
+  }
+  if (!res) return null;
+
+  const finalUrl = res.url || url;
+  try {
+    await assertSafeRemoteUrl(finalUrl);
+  } catch {
+    await res.body?.cancel().catch(() => { });
+    return null;
+  }
+  if (sanitizeAndInspectUrl(finalUrl).verdict === 'BLOCKED') {
+    await res.body?.cancel().catch(() => { });
+    return null;
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  const xFrameOptions = (res.headers.get('x-frame-options') || '').toLowerCase();
+  const csp = (res.headers.get('content-security-policy') || '').toLowerCase();
+
+  if (contentType.startsWith('video/') || contentType.includes('mpegurl')) {
+    await res.body?.cancel().catch(() => { });
+    return {
+      ok: res.ok,
+      status: res.status,
+      finalUrl,
+      contentType,
+      xFrameOptions,
+      csp,
+      html: '',
+    };
+  }
+
+  let html = '';
+  if (res.body) {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          total += value.byteLength;
+          if (total > maxBytes) {
+            chunks.push(value.subarray(0, Math.max(0, value.byteLength - (total - maxBytes))));
+            await reader.cancel().catch(() => { });
+            break;
+          }
+          chunks.push(value);
+        }
+      }
+    } catch {
+      // keep collected bytes
+    }
+    const merged = new Uint8Array(Math.min(total, maxBytes));
+    let offset = 0;
+    for (const c of chunks) {
+      merged.set(c, offset);
+      offset += c.byteLength;
+    }
+    html = new TextDecoder().decode(merged);
+  }
+
+  return {
+    ok: res.ok,
+    status: res.status,
+    finalUrl,
+    contentType,
+    xFrameOptions,
+    csp,
+    html,
+  };
 }
 
 interface YtDlpFormat {
@@ -949,16 +1076,24 @@ async function resolveYouTubeCloud(url: string, safety: SafetyReport): Promise<R
     }
   }
 
-  // Merge verified Clipto / backup cloud YouTube MP4 streams (muxed Audio+Video MP4 first)
+  // Merge verified Clipto + backup cloud YouTube MP4 streams, always prioritizing Audio+Video MP4 as streams[0]
   if (variants.length === 0) {
-    const cloudYtVariants = cliptoResult?.variants.length
-      ? cliptoResult.variants
-      : dcResult?.variants ?? [];
-    for (const v of cloudYtVariants) {
+    const mergedCloud = [
+      ...(cliptoResult?.variants ?? []),
+      ...(dcResult?.variants ?? []),
+    ];
+    mergedCloud.sort((a, b) => {
+      if (a.hasAudio !== b.hasAudio) return a.hasAudio ? -1 : 1;
+      if (a.isHls !== b.isHls) return Number(a.isHls) - Number(b.isHls);
+      return (b.qualityHeight ?? 0) - (a.qualityHeight ?? 0);
+    });
+    for (const v of mergedCloud) {
+      if (variants.some((x) => x.url === v.url)) continue;
       variants.push({
         ...v,
         downloadUrl: buildDownloadUrl(v.url, title, v.isHls ? 'mp4' : v.ext, url),
       });
+      if (variants.length >= 3) break;
     }
   }
 
@@ -1867,9 +2002,11 @@ async function resolveRedditCloud(url: string, safety: SafetyReport): Promise<Re
 
     const post = listings?.[0]?.data?.children?.[0]?.data;
     const rv = post?.secure_media?.reddit_video;
-    if (!post && !rv) return null;
 
-    const title = post?.title || 'Reddit Video';
+    let title = post?.title || 'Reddit Video';
+    let author = post?.author ? `u/${post.author}` : 'Reddit';
+    let thumb = post?.thumbnail && /^https?:/i.test(post.thumbnail) ? post.thumbnail : null;
+    let durationSeconds: number | null = rv?.duration ?? null;
     const variants: MediaStreamVariant[] = [];
     if (rv?.fallback_url && /^https?:/i.test(rv.fallback_url)) {
       variants.push({
@@ -1894,7 +2031,7 @@ async function resolveRedditCloud(url: string, safety: SafetyReport): Promise<Re
         ext: 'm3u8',
         url: rv.hls_url,
         proxyUrl: buildProxyUrl(rv.hls_url),
-        downloadUrl: buildDownloadUrl(rv.hls_url, title, 'm3u8', url),
+        downloadUrl: buildDownloadUrl(rv.hls_url, title, 'mp4', url),
         qualityHeight: rv.height ?? null,
         hasAudio: true,
         hasVideo: true,
@@ -1903,25 +2040,78 @@ async function resolveRedditCloud(url: string, safety: SafetyReport): Promise<Re
         isHls: true,
       });
     }
-    if (variants.length === 0) return null;
+
+    // Fallback for cloud datacenter IPs where Reddit blocks .json: try rxddit.com og:video + Clipto
+    if (variants.length === 0) {
+      try {
+        const rxUrl = base.replace(/^https?:\/\/(?:www\.|old\.|m\.)?reddit\.com/i, 'https://www.rxddit.com');
+        const ctrl = new AbortController();
+        const timer = setTimeout(() => ctrl.abort(), 4500);
+        const rxRes = await fetch(rxUrl, {
+          signal: ctrl.signal,
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)' },
+        }).finally(() => clearTimeout(timer));
+        if (rxRes.ok) {
+          const rxHtml = await rxRes.text();
+          const rxTitle = extractMetaTag(rxHtml, 'og:title');
+          if (rxTitle) title = rxTitle;
+          const rxImg = extractMetaTag(rxHtml, 'og:image');
+          if (rxImg && /^https?:\/\//i.test(rxImg)) thumb = rxImg;
+          const rxVid =
+            extractMetaTag(rxHtml, 'og:video:secure_url') ||
+            extractMetaTag(rxHtml, 'og:video');
+          if (rxVid && /^https?:\/\//i.test(rxVid) && (await verifyDirectStreamCandidate(rxVid))) {
+            variants.push({
+              id: 'reddit-rx-mp4',
+              label: 'Direct MP4',
+              ext: 'mp4',
+              url: rxVid,
+              proxyUrl: buildProxyUrl(rxVid, url),
+              downloadUrl: buildDownloadUrl(rxVid, title, 'mp4', url),
+              qualityHeight: 720,
+              hasAudio: true,
+              hasVideo: true,
+              filesizeBytes: null,
+              mimeType: 'video/mp4',
+              isHls: false,
+            });
+          }
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    if (variants.length === 0) {
+      const cliptoRd = await fetchCliptoMedias(url, title, 'rd', 5000);
+      if (cliptoRd?.variants.length) {
+        if (cliptoRd.title) title = cliptoRd.title;
+        if (cliptoRd.author) author = cliptoRd.author;
+        if (cliptoRd.thumbnailUrl && !thumb) thumb = cliptoRd.thumbnailUrl;
+        if (cliptoRd.durationSeconds && !durationSeconds) durationSeconds = cliptoRd.durationSeconds;
+        variants.push(...cliptoRd.variants);
+      }
+    }
+
+    if (variants.length === 0 && !post) return null;
 
     const updatedSafety = classifyMetadataSafety(safety, {
       title,
       possiblySensitive: post?.over_18,
     });
-    const preferred = variants.find((v) => !v.isHls) ?? variants[0];
+    const preferred = variants.find((v) => !v.isHls) ?? variants[0] ?? null;
 
     return {
       ok: true,
       engine: 'cloud-extractor',
       safety: updatedSafety,
       title,
-      author: post?.author ? `u/${post.author}` : 'Reddit',
-      durationSeconds: rv?.duration ?? null,
-      thumbnailUrl: post?.thumbnail && /^https?:/i.test(post.thumbnail) ? post.thumbnail : null,
+      author,
+      durationSeconds,
+      thumbnailUrl: thumb,
       streams: variants,
-      preferredStreamUrl: preferred.proxyUrl,
-      privacyEmbedUrl: null,
+      preferredStreamUrl: preferred ? preferred.proxyUrl : null,
+      privacyEmbedUrl: `/api/proxy-page?url=${encodeURIComponent(url)}`,
       offlineCapable: variants.some((v) => !v.isHls),
       offlineNote: 'Reddit media resolved cleanly without surrounding feed scripts or ads.',
       ytdlpAvailable: await isYtdlpAvailable(),
@@ -2379,6 +2569,9 @@ async function resolveSearchOrPortalVideoCloud(
       }
 
       const preferred = variants[0] ?? null;
+      const safeThreadsEmbed = embedUrl.startsWith('/api/proxy-page')
+        ? embedUrl
+        : `/api/proxy-page?url=${encodeURIComponent(embedUrl)}`;
       return {
         ok: true,
         engine: 'cloud-extractor',
@@ -2389,12 +2582,12 @@ async function resolveSearchOrPortalVideoCloud(
         thumbnailUrl: thumb,
         streams: variants,
         preferredStreamUrl: preferred ? preferred.proxyUrl : null,
-        privacyEmbedUrl: embedUrl,
+        privacyEmbedUrl: safeThreadsEmbed,
         offlineCapable: variants.length > 0,
         offlineNote:
           variants.length > 0
             ? 'Direct Threads MP4 extracted without login or app prompts; ready for offline Mountain Vault.'
-            : 'Login-free Threads embed active without app install walls or ads.',
+            : 'Login-free Threads reader active without app install walls, framing blocks, or ads.',
         ytdlpAvailable: await isYtdlpAvailable(),
       };
     }
@@ -2548,6 +2741,262 @@ async function resolveSearchOrPortalVideoCloud(
       }
     }
 
+    // 5. Rumble Direct MP4 Extractor (via oEmbed + embedJS JSON + Clipto fallback)
+    if (host === 'rumble.com' || host.endsWith('.rumble.com')) {
+      const oembed = await fetchJsonWithTimeout<{
+        title?: string;
+        author_name?: string;
+        thumbnail_url?: string;
+        duration?: number;
+        html?: string;
+      }>(`https://rumble.com/api/Media/oembed.json?url=${encodeURIComponent(url)}`, 5000);
+      const embedId =
+        oembed?.html?.match(/\/embed\/([a-z0-9]+)/i)?.[1] ||
+        u.pathname.match(/^\/embed\/([a-z0-9]+)/i)?.[1] ||
+        null;
+
+      let title = oembed?.title || 'Rumble Video';
+      const author = oembed?.author_name || 'Rumble';
+      let thumb = oembed?.thumbnail_url || null;
+      let durationSeconds = oembed?.duration ?? null;
+      const variants: MediaStreamVariant[] = [];
+
+      if (embedId) {
+        const ej = await fetchJsonWithTimeout<{
+          title?: string;
+          duration?: number;
+          i?: string;
+          ua?: { mp4?: Record<string, { url?: string; meta?: { size?: number; h?: number } }> };
+          u?: { mp4?: { url?: string } };
+        }>(`https://rumble.com/embedJS/u3/?request=video&ver=2&v=${encodeURIComponent(embedId)}`, 5000);
+
+        if (ej?.title) title = ej.title;
+        if (ej?.duration && !durationSeconds) durationSeconds = ej.duration;
+        if (ej?.i && !thumb) thumb = ej.i;
+
+        const mp4Entries = Object.entries(ej?.ua?.mp4 ?? {})
+          .filter(([, v]) => v?.url && /^https?:\/\//i.test(v.url))
+          .sort((a, b) => (Number(b[0]) || b[1].meta?.h || 0) - (Number(a[0]) || a[1].meta?.h || 0));
+
+        for (const [q, info] of mp4Entries) {
+          if (!info.url) continue;
+          const h = info.meta?.h ?? (Number(q) || 480);
+          variants.push({
+            id: `rumble-${q}`,
+            label: `${h}p MP4`,
+            ext: 'mp4',
+            url: info.url,
+            proxyUrl: buildProxyUrl(info.url, url),
+            downloadUrl: buildDownloadUrl(info.url, title, 'mp4', url),
+            qualityHeight: h,
+            hasAudio: true,
+            hasVideo: true,
+            filesizeBytes: info.meta?.size ?? null,
+            mimeType: 'video/mp4',
+            isHls: false,
+          });
+        }
+        if (variants.length === 0 && ej?.u?.mp4?.url && /^https?:\/\//i.test(ej.u.mp4.url)) {
+          variants.push({
+            id: 'rumble-direct',
+            label: 'Direct MP4',
+            ext: 'mp4',
+            url: ej.u.mp4.url,
+            proxyUrl: buildProxyUrl(ej.u.mp4.url, url),
+            downloadUrl: buildDownloadUrl(ej.u.mp4.url, title, 'mp4', url),
+            qualityHeight: 480,
+            hasAudio: true,
+            hasVideo: true,
+            filesizeBytes: null,
+            mimeType: 'video/mp4',
+            isHls: false,
+          });
+        }
+      }
+
+      if (variants.length === 0) {
+        const cliptoRm = await fetchCliptoMedias(url, title, 'rm', 5500);
+        if (cliptoRm?.variants.length) {
+          variants.push(...cliptoRm.variants);
+        }
+      }
+
+      const preferred = variants[0] ?? null;
+      return {
+        ok: true,
+        engine: 'cloud-extractor',
+        safety: classifyMetadataSafety(safety, { title }),
+        title,
+        author,
+        durationSeconds,
+        thumbnailUrl: thumb,
+        streams: variants,
+        preferredStreamUrl: preferred ? preferred.proxyUrl : null,
+        privacyEmbedUrl: embedId
+          ? `https://rumble.com/embed/${embedId}/`
+          : `/api/proxy-page?url=${encodeURIComponent(url)}`,
+        offlineCapable: variants.length > 0,
+        offlineNote:
+          variants.length > 0
+            ? 'Direct Rumble MP4 extracted cleanly with page ads stripped; ready for download and offline vault.'
+            : 'Isolated Rumble embed active without surrounding page ads.',
+        ytdlpAvailable: await isYtdlpAvailable(),
+      };
+    }
+
+    // 6. Bluesky Video Posts (official public XRPC API)
+    if (host === 'bsky.app' || host.endsWith('.bsky.app')) {
+      const bskyMatch = u.pathname.match(/^\/profile\/([^/]+)\/post\/([a-zA-Z0-9]+)/i);
+      if (bskyMatch) {
+        const [, actor, rkey] = bskyMatch;
+        const atUri = `at://${actor}/app.bsky.feed.post/${rkey}`;
+        const thread = await fetchJsonWithTimeout<{
+          thread?: {
+            post?: {
+              author?: { displayName?: string; handle?: string };
+              record?: { text?: string };
+              embed?: {
+                playlist?: string;
+                thumbnail?: string;
+                media?: { playlist?: string; thumbnail?: string };
+              };
+            };
+          };
+        }>(
+          `https://public.api.bsky.app/xrpc/app.bsky.feed.getPostThread?uri=${encodeURIComponent(atUri)}&depth=0`,
+          5000
+        );
+        const post = thread?.thread?.post;
+        if (post) {
+          const title = post.record?.text?.slice(0, 96)?.trim() || `Bluesky Post (${rkey})`;
+          const author = post.author?.displayName || `@${post.author?.handle || actor}`;
+          const playlist = post.embed?.playlist || post.embed?.media?.playlist || null;
+          const thumb = post.embed?.thumbnail || post.embed?.media?.thumbnail || null;
+          const variants: MediaStreamVariant[] = [];
+          if (playlist && /^https?:\/\//i.test(playlist)) {
+            variants.push({
+              id: 'bsky-hls',
+              label: 'HD Video Stream (HLS/MP4)',
+              ext: 'm3u8',
+              url: playlist,
+              proxyUrl: buildProxyUrl(playlist, url),
+              downloadUrl: buildDownloadUrl(playlist, title, 'mp4', url),
+              qualityHeight: 720,
+              hasAudio: true,
+              hasVideo: true,
+              filesizeBytes: null,
+              mimeType: 'application/vnd.apple.mpegurl',
+              isHls: true,
+            });
+          }
+          return {
+            ok: true,
+            engine: 'cloud-extractor',
+            safety: classifyMetadataSafety(safety, { title }),
+            title,
+            author,
+            durationSeconds: null,
+            thumbnailUrl: thumb,
+            streams: variants,
+            preferredStreamUrl: variants[0]?.proxyUrl ?? null,
+            privacyEmbedUrl: `/api/proxy-page?url=${encodeURIComponent(url)}`,
+            offlineCapable: false,
+            offlineNote:
+              variants.length > 0
+                ? 'Bluesky video stream extracted via official public API; ready for ad-free playback and video download.'
+                : 'Isolated Bluesky post view active.',
+            ytdlpAvailable: await isYtdlpAvailable(),
+          };
+        }
+      }
+    }
+
+    // 7. PeerTube federated video instances (/w/<shortUUID> or /videos/watch/<uuid>)
+    const ptMatch = u.pathname.match(/^\/(?:w|videos\/watch)\/([a-zA-Z0-9-]{8,40})\/?$/i);
+    if (ptMatch && !/youtube|vimeo|dailymotion|tiktok|instagram|facebook|twitter|x\.com/i.test(host)) {
+      const ptId = ptMatch[1];
+      const ptMeta = await fetchJsonWithTimeout<{
+        name?: string;
+        duration?: number;
+        thumbnailPath?: string;
+        account?: { displayName?: string; name?: string };
+        files?: { fileDownloadUrl?: string; fileUrl?: string; size?: number; resolution?: { id?: number; label?: string } }[];
+        streamingPlaylists?: {
+          playlistUrl?: string;
+          files?: { fileDownloadUrl?: string; fileUrl?: string; size?: number; resolution?: { id?: number; label?: string } }[];
+        }[];
+      }>(`${u.origin}/api/v1/videos/${encodeURIComponent(ptId)}`, 4500);
+
+      if (ptMeta?.name) {
+        const title = ptMeta.name;
+        const author = ptMeta.account?.displayName || ptMeta.account?.name || safety.hostname;
+        const thumb = ptMeta.thumbnailPath ? new URL(ptMeta.thumbnailPath, u.origin).toString() : null;
+        const variants: MediaStreamVariant[] = [];
+
+        const rawFiles = [
+          ...(ptMeta.files ?? []),
+          ...((ptMeta.streamingPlaylists ?? []).flatMap((sp) => sp.files ?? [])),
+        ]
+          .filter((f) => Boolean(f.fileDownloadUrl || f.fileUrl))
+          .sort((a, b) => (b.resolution?.id ?? 0) - (a.resolution?.id ?? 0));
+
+        for (const f of rawFiles) {
+          const direct = f.fileDownloadUrl || f.fileUrl!;
+          if (!/^https?:\/\//i.test(direct) || variants.some((v) => v.url === direct)) continue;
+          const h = f.resolution?.id ?? null;
+          variants.push({
+            id: `pt-mp4-${variants.length}`,
+            label: `${f.resolution?.label || (h ? `${h}p` : 'HD')} MP4`,
+            ext: 'mp4',
+            url: direct,
+            proxyUrl: buildProxyUrl(direct, url),
+            downloadUrl: buildDownloadUrl(direct, title, 'mp4', url),
+            qualityHeight: h,
+            hasAudio: true,
+            hasVideo: true,
+            filesizeBytes: f.size ?? null,
+            mimeType: 'video/mp4',
+            isHls: false,
+          });
+          if (variants.length >= 3) break;
+        }
+
+        if (variants.length === 0 && ptMeta.streamingPlaylists?.[0]?.playlistUrl) {
+          const hls = ptMeta.streamingPlaylists[0].playlistUrl;
+          variants.push({
+            id: 'pt-hls',
+            label: 'HLS Stream',
+            ext: 'm3u8',
+            url: hls,
+            proxyUrl: buildProxyUrl(hls, url),
+            downloadUrl: buildDownloadUrl(hls, title, 'mp4', url),
+            qualityHeight: 1080,
+            hasAudio: true,
+            hasVideo: true,
+            filesizeBytes: null,
+            mimeType: 'application/vnd.apple.mpegurl',
+            isHls: true,
+          });
+        }
+
+        return {
+          ok: true,
+          engine: 'cloud-extractor',
+          safety: classifyMetadataSafety(safety, { title }),
+          title,
+          author,
+          durationSeconds: ptMeta.duration ?? null,
+          thumbnailUrl: thumb,
+          streams: variants,
+          preferredStreamUrl: variants[0]?.proxyUrl ?? null,
+          privacyEmbedUrl: `${u.origin}/videos/embed/${encodeURIComponent(ptId)}`,
+          offlineCapable: variants.some((v) => !v.isHls),
+          offlineNote: 'Direct PeerTube MP4 extracted cleanly for ad-free playback and download.',
+          ytdlpAvailable: await isYtdlpAvailable(),
+        };
+      }
+    }
+
     return null;
   } catch {
     return null;
@@ -2568,7 +3017,48 @@ async function resolveAnyWebVideoPage(
     return null;
   }
 
-  const html = await fetchTextBounded(url);
+  const page = await fetchWebPageWithHeaders(url);
+  if (!page) return null;
+
+  const finalUrl = page.finalUrl || url;
+  // If the URL directly responded with video/* or HLS mpegurl, return direct media immediately without a second fetch
+  if (page.contentType.startsWith('video/') || page.contentType.includes('mpegurl')) {
+    const isHls = page.contentType.includes('mpegurl') || /\.m3u8(\?|#|$)/i.test(finalUrl);
+    const ext = isHls ? 'm3u8' : finalUrl.match(/\.(webm|mov|ogv|m4v)/i)?.[1]?.toLowerCase() ?? 'mp4';
+    const rawName = decodeURIComponent(new URL(finalUrl).pathname.split('/').pop() || 'Direct Video Stream');
+    const directTitle = rawName.replace(/\.[a-z0-9]+$/i, '').replace(/[-_]+/g, ' ') || 'Direct Video Stream';
+    const variant: MediaStreamVariant = {
+      id: 'direct-web-source',
+      label: isHls ? 'HLS Stream' : `Direct ${ext.toUpperCase()}`,
+      ext,
+      url: finalUrl,
+      proxyUrl: buildProxyUrl(finalUrl),
+      downloadUrl: buildDownloadUrl(finalUrl, directTitle, isHls ? 'mp4' : ext),
+      qualityHeight: null,
+      hasAudio: true,
+      hasVideo: true,
+      filesizeBytes: null,
+      mimeType: isHls ? 'application/vnd.apple.mpegurl' : `video/${ext}`,
+      isHls,
+    };
+    return {
+      ok: true,
+      engine: 'cloud-direct',
+      safety,
+      title: directTitle,
+      author: safety.hostname,
+      durationSeconds: null,
+      thumbnailUrl: null,
+      streams: [variant],
+      preferredStreamUrl: variant.proxyUrl,
+      privacyEmbedUrl: null,
+      offlineCapable: !isHls,
+      offlineNote: 'Direct stream verified; ready for playback, download, and offline Mountain Vault caching.',
+      ytdlpAvailable: await isYtdlpAvailable(),
+    };
+  }
+
+  const html = page.html;
   if (!html) return null;
 
   const candidateUrls: { url: string; authoritative: boolean }[] = [];
@@ -2579,36 +3069,36 @@ async function resolveAnyWebVideoPage(
     extractMetaTag(html, 'twitter:player:stream');
   if (metaVid) candidateUrls.push({ url: metaVid, authoritative: true });
 
-  // Only extract <video>/<source> tags when the page has a single primary video player (not a multi-card gallery or background loop)
-  const allVideoTags = [...html.matchAll(/<video\b[^>]*>/gi)];
-  if (allVideoTags.length <= 2) {
-    for (const tagMatch of html.matchAll(/<(?:video|source)\b([^>]+)>/gi)) {
-      const attrs = tagMatch[1] || '';
-      if (/\bloop\b/i.test(attrs) && /\bmuted\b/i.test(attrs)) continue;
-      const srcMatch = attrs.match(/\bsrc=["']([^"']+)["']/i);
-      if (srcMatch?.[1]) {
-        const candidate = decodeHtmlEntities(srcMatch[1]);
-        if (!PREVIEW_OR_DECO_MEDIA_RE.test(candidate)) {
-          candidateUrls.push({ url: candidate, authoritative: false });
-        }
+  // Extract primary <video>/<source> elements (including data-src / data-video-url / data-mp4 / data-hls) while skipping decorative loop+muted clips
+  for (const tagMatch of html.matchAll(/<(?:video|source)\b([^>]+)>/gi)) {
+    const attrs = tagMatch[1] || '';
+    if (/\bloop\b/i.test(attrs) && /\bmuted\b/i.test(attrs)) continue;
+    const srcMatch = attrs.match(
+      /\b(?:src|data-src|data-video-url|data-mp4|data-hls|data-stream)\s*=\s*["']([^"']+)["']/i
+    );
+    if (srcMatch?.[1]) {
+      const candidate = decodeHtmlEntities(srcMatch[1]);
+      if (!PREVIEW_OR_DECO_MEDIA_RE.test(candidate)) {
+        candidateUrls.push({ url: candidate, authoritative: false });
       }
     }
+    if (candidateUrls.length >= 12) break;
   }
 
-  // Only extract JSON-LD contentUrl when the page defines a single primary VideoObject (not an ItemList gallery of many cards)
-  const jsonLdContentUrls = [...html.matchAll(/"contentUrl"\s*:\s*"([^"]+)"/gi)].map((m) =>
-    m[1].replace(/\\\//g, '/')
-  );
-  if (jsonLdContentUrls.length === 1 && !PREVIEW_OR_DECO_MEDIA_RE.test(jsonLdContentUrls[0])) {
-    candidateUrls.push({ url: jsonLdContentUrls[0], authoritative: true });
+  // Extract JSON-LD VideoObject contentUrl values (skipping previews/teasers)
+  const jsonLdContentUrls = [...html.matchAll(/"contentUrl"\s*:\s*"([^"]+)"/gi)]
+    .map((m) => m[1].replace(/\\\//g, '/'))
+    .filter((u) => !PREVIEW_OR_DECO_MEDIA_RE.test(u));
+  for (const ju of jsonLdContentUrls.slice(0, 3)) {
+    candidateUrls.push({ url: ju, authoritative: true });
   }
 
-  // Structured player config extraction for external media sites (TED, W3Schools, JWPlayer, Video.js, Plyr, etc.)
+  // Structured player config + inline media URL extraction for external sites (TED, W3Schools, JWPlayer, Video.js, Plyr, Mux, Next.js __NEXT_DATA__, etc.)
   const normalizedHtml = html.replace(/\\\//g, '/').replace(/\\u0026/gi, '&');
   const structuredMp4Urls = new Set<string>();
   const structuredHlsUrls = new Set<string>();
   for (const cfgMatch of normalizedHtml.matchAll(
-    /(?:file|src|mp4|mp4Url|videoUrl|video_url|streamUrl|mediaUrl|playbackUrl|hd_url|sd_url|fallback|downloadUrl|contentUrl)["']?\s*[:=]\s*["']((?:https?:\/\/|\/)[^"'\s<>\\]+\.(?:mp4|webm|m4v|mov|m3u8)(?:\?[^"'\s<>\\]*)?)["']/gi
+    /(?:file|src|url|mp4|mp4Url|hls|hlsUrl|videoUrl|video_url|streamUrl|mediaUrl|playbackUrl|manifestUrl|playlist|hd_url|sd_url|fallback|downloadUrl|contentUrl)["']?\s*[:=]\s*["']((?:https?:\/\/|\/)[^"'\s<>\\]+\.(?:mp4|webm|m4v|mov|m3u8)(?:\?[^"'\s<>\\]*)?)["']/gi
   )) {
     const raw = decodeHtmlEntities(cfgMatch[1]);
     if (PREVIEW_OR_DECO_MEDIA_RE.test(raw)) continue;
@@ -2618,6 +3108,9 @@ async function resolveAnyWebVideoPage(
       structuredMp4Urls.add(raw);
     }
     if (structuredMp4Urls.size >= 6 && structuredHlsUrls.size >= 3) break;
+  }
+  for (const muxMatch of normalizedHtml.matchAll(/https:\/\/stream\.mux\.com\/[a-zA-Z0-9_-]+\.m3u8/gi)) {
+    if (structuredHlsUrls.size < 4) structuredHlsUrls.add(muxMatch[0]);
   }
   for (const su of structuredMp4Urls) {
     candidateUrls.push({ url: su, authoritative: false });
@@ -2649,11 +3142,13 @@ async function resolveAnyWebVideoPage(
 
   const seen = new Set<string>();
   const variants: MediaStreamVariant[] = [];
+  let checkedCount = 0;
 
   for (const { url: rawCandidate, authoritative } of candidateUrls) {
+    if (variants.filter((v) => !v.isHls).length >= 2 || variants.length >= 4 || checkedCount >= 6) break;
     let resolved: string;
     try {
-      resolved = new URL(rawCandidate, url).toString();
+      resolved = new URL(rawCandidate, finalUrl).toString();
     } catch {
       continue;
     }
@@ -2674,11 +3169,12 @@ async function resolveAnyWebVideoPage(
     const isDirectStream = isHls || /\.(mp4|webm|m4v|mov)(\?|#|$)/i.test(resolved);
     if (!isDirectStream) continue;
 
+    checkedCount++;
     // Verify that the direct stream candidate actually responds with a valid media Content-Type
     // and is not a tiny preview/hover animation
     const playable = await verifyDirectStreamCandidate(
       resolved,
-      url,
+      finalUrl,
       authoritative ? 0 : 250_000
     );
     if (!playable) continue;
@@ -2689,8 +3185,8 @@ async function resolveAnyWebVideoPage(
       label: isHls ? 'HLS Stream' : `Direct ${ext.toUpperCase()}`,
       ext,
       url: resolved,
-      proxyUrl: buildProxyUrl(resolved, url),
-      downloadUrl: buildDownloadUrl(resolved, title, isHls ? 'mp4' : ext, url),
+      proxyUrl: buildProxyUrl(resolved, finalUrl),
+      downloadUrl: buildDownloadUrl(resolved, title, isHls ? 'mp4' : ext, finalUrl),
       qualityHeight: null,
       hasAudio: true,
       hasVideo: true,
@@ -2698,14 +3194,15 @@ async function resolveAnyWebVideoPage(
       mimeType: isHls ? 'application/vnd.apple.mpegurl' : `video/${ext}`,
       isHls,
     });
-    if (variants.filter((v) => !v.isHls).length >= 2 || variants.length >= 4) break;
   }
 
   variants.sort((a, b) => Number(a.isHls) - Number(b.isHls));
 
-  // Always compute clean embedded player or ad-shielded page fallback so the user can always view the exact original video/page
+  // Detect embedded video players (including lazy data-src iframes, protocol-relative URLs, and lite-youtube facades)
   let embedFallback: string | null = null;
-  const ytEmbed = html.match(/https:\/\/www\.youtube(?:-nocookie)?\.com\/embed\/([a-zA-Z0-9_-]{11})/);
+  const ytEmbed =
+    normalizedHtml.match(/(?:https?:)?\/\/(?:www\.)?youtube(?:-nocookie)?\.com\/embed\/([a-zA-Z0-9_-]{11})/) ||
+    normalizedHtml.match(/<lite-youtube[^>]+videoid=["']([a-zA-Z0-9_-]{11})["']/i);
   if (ytEmbed?.[1]) {
     if (variants.length === 0) {
       const ytEmbedded = await resolveYouTubeCloud(
@@ -2716,7 +3213,9 @@ async function resolveAnyWebVideoPage(
     }
     embedFallback = `https://www.youtube-nocookie.com/embed/${ytEmbed[1]}?rel=0&modestbranding=1&iv_load_policy=3`;
   } else {
-    const vmEmbed = html.match(/https:\/\/player\.vimeo\.com\/video\/(\d+)/);
+    const vmEmbed = normalizedHtml.match(/(?:https?:)?\/\/player\.vimeo\.com\/video\/(\d+)/);
+    const dmEmbed = normalizedHtml.match(/(?:https?:)?\/\/(?:www\.|geo\.)?dailymotion\.com\/embed\/video\/([a-zA-Z0-9]+)/);
+    const rmEmbed = normalizedHtml.match(/(?:https?:)?\/\/rumble\.com\/embed\/([a-z0-9]+)/i);
     if (vmEmbed?.[1]) {
       if (variants.length === 0) {
         const vmEmbedded = await resolveVimeoCloud(
@@ -2726,8 +3225,19 @@ async function resolveAnyWebVideoPage(
         if (vmEmbedded && vmEmbedded.streams.length > 0) return vmEmbedded;
       }
       embedFallback = `https://player.vimeo.com/video/${vmEmbed[1]}?dnt=1`;
+    } else if (dmEmbed?.[1]) {
+      if (variants.length === 0) {
+        const dmEmbedded = await resolveDailymotionCloud(
+          `https://www.dailymotion.com/video/${dmEmbed[1]}`,
+          updatedSafety
+        );
+        if (dmEmbedded && dmEmbedded.streams.length > 0) return dmEmbedded;
+      }
+      embedFallback = `https://www.dailymotion.com/embed/video/${dmEmbed[1]}?ui-start-screen-info=false`;
+    } else if (rmEmbed?.[1]) {
+      embedFallback = `https://rumble.com/embed/${rmEmbed[1]}/`;
     } else {
-      const jsonEmbed = html.match(/"embedUrl"\s*:\s*"([^"]+)"/i)?.[1]?.replace(/\\\//g, '/');
+      const jsonEmbed = normalizedHtml.match(/"embedUrl"\s*:\s*"([^"]+)"/i)?.[1];
       if (jsonEmbed && /^https:\/\//i.test(jsonEmbed)) {
         try {
           if (!isAdNetworkHost(new URL(jsonEmbed).hostname)) embedFallback = jsonEmbed;
@@ -2736,14 +3246,16 @@ async function resolveAnyWebVideoPage(
         }
       }
       if (!embedFallback) {
-        for (const frameMatch of html.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)) {
+        for (const frameMatch of html.matchAll(
+          /<iframe[^>]+(?:src|data-src|data-lazy-src)=["']((?:https?:)?\/\/[^"']+)["']/gi
+        )) {
           const rawSrc = decodeHtmlEntities(frameMatch[1] || '');
-          if (!/^https:\/\//i.test(rawSrc)) continue;
+          const absSrc = rawSrc.startsWith('//') ? `https:${rawSrc}` : rawSrc;
           try {
-            const u = new URL(rawSrc);
+            const u = new URL(absSrc);
             if (isAdNetworkHost(u.hostname)) continue;
             if (
-              /vimeo|dailymotion|peertube|rumble|loom|ted\.com|twitch\.tv|bilibili|archive\.org|youtube/i.test(
+              /vimeo|dailymotion|peertube|rumble|loom|ted\.com|twitch\.tv|bilibili|archive\.org|youtube|wistia|streamable|jwplatform|brightcove|cloudflarestream/i.test(
                 u.hostname + u.pathname
               )
             ) {
@@ -2758,34 +3270,27 @@ async function resolveAnyWebVideoPage(
     }
   }
 
+  // Decide framing policy directly from the GET headers & HTML meta tags — zero extra HEAD roundtrip and zero "refused to connect"
   if (!embedFallback) {
-    let framingRestricted = false;
-    try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 3500);
-      const headRes = await fetch(url, {
-        method: 'HEAD',
-        signal: controller.signal,
-        headers: {
-          'User-Agent':
-            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
-        },
-      }).finally(() => clearTimeout(timer));
-      const xfo = (headRes.headers.get('x-frame-options') || '').toLowerCase();
-      const csp = (headRes.headers.get('content-security-policy') || '').toLowerCase();
-      if (
-        xfo.includes('deny') ||
-        xfo.includes('sameorigin') ||
-        (csp.includes('frame-ancestors') && !csp.includes('frame-ancestors *'))
-      ) {
-        framingRestricted = true;
-      }
-    } catch {
-      framingRestricted = true;
-    }
+    const headSnippet = html.slice(0, 4000).toLowerCase();
+    const metaBlocksFraming =
+      /http-equiv=["']x-frame-options["'][^>]*content=["'][^"']*(?:deny|sameorigin)/i.test(headSnippet) ||
+      /http-equiv=["']content-security-policy["'][^>]*frame-ancestors/i.test(headSnippet);
+    const wafBlocked =
+      !page.ok ||
+      /<title[^>]*>\s*(?:just a moment|attention required|access denied|403 forbidden|blocked)/i.test(
+        headSnippet
+      );
+    const framingRestricted =
+      wafBlocked ||
+      metaBlocksFraming ||
+      page.xFrameOptions.includes('deny') ||
+      page.xFrameOptions.includes('sameorigin') ||
+      (page.csp.includes('frame-ancestors') && !page.csp.includes('frame-ancestors *'));
+
     embedFallback = framingRestricted
-      ? `/api/proxy-page?url=${encodeURIComponent(url)}`
-      : url;
+      ? `/api/proxy-page?url=${encodeURIComponent(finalUrl)}`
+      : finalUrl;
   }
 
   const preferred = variants.find((v) => !v.isHls) ?? variants[0] ?? null;
@@ -2804,8 +3309,8 @@ async function resolveAnyWebVideoPage(
     offlineCapable: variants.some((v) => !v.isHls),
     offlineNote:
       variants.length > 0
-        ? 'Direct video stream extracted with page ads stripped; ready for offline Mountain Vault.'
-        : 'Ad-shielded sandbox player active: popup ads and redirect traps are blocked while the clean destination loads.',
+        ? 'Direct video stream extracted with page ads stripped; ready for download and offline Mountain Vault.'
+        : 'Ad-shielded sandbox player active: framing locks, popup ads, and redirect traps are stripped while the clean destination loads.',
     ytdlpAvailable: await isYtdlpAvailable(),
   };
 }
@@ -2906,15 +3411,18 @@ export async function resolveVideoSource(rawUrl: string): Promise<ResolvedMedia>
     if (vm) return vm;
   }
 
-  const directProbe = await resolveDirectMedia(cleanUrl, safety);
-  if (directProbe) return directProbe;
+  if (/\.(mp4|webm|m4v|mov|ogv|m3u8)(\?|#|$)/i.test(cleanUrl)) {
+    const directProbe = await resolveDirectMedia(cleanUrl, safety);
+    if (directProbe) return directProbe;
+  }
 
   const webProbe = await resolveAnyWebVideoPage(cleanUrl, safety, safety.sourceType);
   if (webProbe) return webProbe;
 
-  // Last clean metadata fallback via noembed so general links still identify cleanly
+  // Last clean metadata fallback via noembed; always route unreachable/WAF-blocked hosts via /api/proxy-page to prevent iframe "refused to connect"
   const noembed = await fetchJsonWithTimeout<{ title?: string; author_name?: string; thumbnail_url?: string }>(
-    `https://noembed.com/embed?url=${encodeURIComponent(cleanUrl)}`
+    `https://noembed.com/embed?url=${encodeURIComponent(cleanUrl)}`,
+    3500
   );
 
   return {
@@ -2927,10 +3435,10 @@ export async function resolveVideoSource(rawUrl: string): Promise<ResolvedMedia>
     thumbnailUrl: noembed?.thumbnail_url || null,
     streams: [],
     preferredStreamUrl: null,
-    privacyEmbedUrl: cleanUrl,
+    privacyEmbedUrl: `/api/proxy-page?url=${encodeURIComponent(cleanUrl)}`,
     offlineCapable: false,
     offlineNote:
-      'Link passed ad and safety inspection cleanly; isolated in popup-blocking sandbox player without external ad scripts.',
+      'Link passed ad and safety inspection cleanly; routed through PineReel ad-shielded reader so frame-restricted sites never fail with refused-to-connect.',
     ytdlpAvailable: await isYtdlpAvailable(),
   };
 }

@@ -124,17 +124,27 @@ export function VideoWorkbench({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: clean }),
+        signal: AbortSignal.timeout(28_000),
       });
-      const data = (await res.json()) as ResolvedMedia & { error?: string };
+      const rawText = await res.text();
+      let data: (ResolvedMedia & { error?: string }) | null = null;
+      try {
+        data = JSON.parse(rawText) as ResolvedMedia & { error?: string };
+      } catch {
+        data = null;
+      }
       if (!data?.safety) {
-        setErrorMsg(data?.error || 'Could not inspect this URL.');
+        setErrorMsg(
+          data?.error ||
+            `Remote site returned HTTP ${res.status}. Retry or verify the link is publicly reachable.`
+        );
         setResolved(null);
         return;
       }
       setResolved(data);
       setSelectedVariantId(data.streams?.[0]?.id ?? null);
     } catch {
-      setErrorMsg('Network unavailable while reaching link inspector. Open Offline Vault for cached videos.');
+      setErrorMsg('Request timed out or upstream host did not respond in time. Retry or open Offline Vault for cached videos.');
     } finally {
       setLoading(false);
     }

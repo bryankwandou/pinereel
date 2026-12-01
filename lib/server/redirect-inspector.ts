@@ -1,14 +1,50 @@
 import dns from 'node:dns/promises';
 import {
   extractWrappedDestinationUrl,
+  isAdNetworkHost,
   isPrivateOrReservedHost,
   isShortenerHost,
   sanitizeAndInspectUrl,
   type SafetyReport,
 } from '@/lib/shared/safety';
 
-const MAX_REDIRECT_HOPS = 5;
-const REQUEST_TIMEOUT_MS = 6500;
+const MAX_REDIRECT_HOPS = 4;
+const REQUEST_TIMEOUT_MS = 3200;
+const BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+async function readHeadSnippet(res: Response, maxBytes = 8192): Promise<string> {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        const remaining = maxBytes - total;
+        if (value.byteLength >= remaining) {
+          chunks.push(value.subarray(0, remaining));
+          total += remaining;
+          await reader.cancel().catch(() => { });
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+  } catch {
+    // ignore partial stream read errors
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
 
 export async function assertSafeRemoteUrl(rawUrl: string): Promise<URL> {
   const parsed = new URL(rawUrl);
@@ -50,11 +86,13 @@ export async function inspectAndUnwrapUrl(rawInput: string): Promise<SafetyRepor
   const parsedInitial = new URL(initial.sanitizedUrl);
   const chain: string[] = [initial.sanitizedUrl];
 
-  // Unwrap shorteners, share links, or ad wrappers without executing HTML/JS.
+  // Unwrap shorteners, ad wrappers, share/redirect paths, or redirect query links without buffering whole pages.
+  const hasRedirectParam = Boolean(extractWrappedDestinationUrl(parsedInitial));
   const shouldUnwrap =
+    hasRedirectParam ||
     isShortenerHost(parsedInitial.hostname) ||
-    initial.sourceType === 'other' ||
-    /^\/(t|share)\//i.test(parsedInitial.pathname);
+    isAdNetworkHost(parsedInitial.hostname) ||
+    /^\/(t|share|r|go|out|redirect|link|clk)\//i.test(parsedInitial.pathname);
 
   if (!shouldUnwrap) {
     return initial;
@@ -102,7 +140,8 @@ export async function inspectAndUnwrapUrl(rawInput: string): Promise<SafetyRepor
         redirect: 'manual',
         signal: controller.signal,
         headers: {
-          'User-Agent': 'PineReelSafetyInspector/1.0',
+          'User-Agent': BROWSER_UA,
+          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         },
       });
 
@@ -112,7 +151,8 @@ export async function inspectAndUnwrapUrl(rawInput: string): Promise<SafetyRepor
           redirect: 'manual',
           signal: controller.signal,
           headers: {
-            'User-Agent': 'PineReelSafetyInspector/1.0',
+            'User-Agent': BROWSER_UA,
+            Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
             Range: 'bytes=0-4095',
           },
         });
@@ -120,6 +160,7 @@ export async function inspectAndUnwrapUrl(rawInput: string): Promise<SafetyRepor
       clearTimeout(timer);
 
       if (res.status >= 300 && res.status < 400) {
+        await res.body?.cancel().catch(() => { });
         const loc = res.headers.get('location');
         if (!loc) break;
         const resolvedUrl = new URL(loc, target);
@@ -156,7 +197,7 @@ export async function inspectAndUnwrapUrl(rawInput: string): Promise<SafetyRepor
 
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (ct.includes('text/html') && res.body) {
-        const snippet = (await res.text()).slice(0, 4096);
+        const snippet = await readHeadSnippet(res, 8192);
         const metaRefresh = snippet.match(
           /<meta[^>]+http-equiv=["']refresh["'][^>]+content=["'][^"']*url=([^"'\s>]+)/i
         );
@@ -170,6 +211,8 @@ export async function inspectAndUnwrapUrl(rawInput: string): Promise<SafetyRepor
             continue;
           }
         }
+      } else {
+        await res.body?.cancel().catch(() => { });
       }
       break;
     } catch {
