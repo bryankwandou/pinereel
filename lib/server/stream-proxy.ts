@@ -396,6 +396,7 @@ export async function proxyMediaStream(
   const contentRange = upstream.headers.get('content-range');
   if (contentRange) outHeaders.set('Content-Range', contentRange);
   outHeaders.set('X-Content-Type-Options', 'nosniff');
+  outHeaders.set('Cache-Control', 'no-store');
 
   if (asAttachmentFilename) {
     const safeName = asAttachmentFilename.replace(/[^a-zA-Z0-9._-]+/g, '-');

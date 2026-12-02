@@ -111,7 +111,10 @@ export async function cacheStreamIntoVault(params: {
   kidSafe: boolean;
   onProgress?: (loadedBytes: number, totalBytes: number | null) => void;
 }): Promise<VaultSummary> {
-  const res = await fetch(params.streamUrl);
+  const fetchUrl = params.streamUrl.includes('?')
+    ? `${params.streamUrl}&_vault=1`
+    : `${params.streamUrl}?_vault=1`;
+  const res = await fetch(fetchUrl, { cache: 'no-store' });
   if (!res.ok || !res.body) {
     throw new Error(`Stream fetch failed with HTTP ${res.status}`);
   }

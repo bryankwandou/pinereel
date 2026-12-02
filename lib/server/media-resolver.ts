@@ -581,6 +581,14 @@ async function resolveDirectMedia(url: string, safety: SafetyReport): Promise<Re
     clearTimeout(timer);
 
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (
+      contentType.includes('text/html') ||
+      contentType.includes('application/xhtml') ||
+      contentType.includes('application/json') ||
+      contentType.includes('text/plain')
+    ) {
+      return null;
+    }
     const contentLengthRaw = res.headers.get('content-length');
     const size = contentLengthRaw ? Number(contentLengthRaw) : null;
     const isHls = /\.m3u8(\?|#|$)/i.test(url) || contentType.includes('mpegurl');
@@ -1790,15 +1798,18 @@ async function resolveStreamableCloud(url: string, safety: SafetyReport): Promis
   let durationSeconds: number | null = null;
 
   for (const [k, f] of Object.entries(meta.files)) {
-    if (f.url && /^https?:/i.test(f.url)) {
+    const cleanFileUrl = f.url
+      ?.replace(/^https?:(?=https?:\/\/)/i, '')
+      .replace(/^\/\//, 'https://');
+    if (cleanFileUrl && /^https?:\/\//i.test(cleanFileUrl)) {
       if (f.duration && !durationSeconds) durationSeconds = Math.round(f.duration);
       variants.push({
         id: `st-${k}`,
         label: f.height ? `${f.height}p MP4` : `${k.toUpperCase()} MP4`,
         ext: 'mp4',
-        url: f.url,
-        proxyUrl: buildProxyUrl(f.url),
-        downloadUrl: buildDownloadUrl(f.url, title, 'mp4', url),
+        url: cleanFileUrl,
+        proxyUrl: buildProxyUrl(cleanFileUrl),
+        downloadUrl: buildDownloadUrl(cleanFileUrl, title, 'mp4', url),
         qualityHeight: f.height ?? null,
         hasAudio: true,
         hasVideo: true,
